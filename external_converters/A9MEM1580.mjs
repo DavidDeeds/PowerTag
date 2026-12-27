@@ -1,13 +1,11 @@
-// Schneider Electric PowerTag Energy F160 (A9MEM1580) — external converter 1.2.0
-// Includes 1.1 (multi-cluster PF, active export, temperature and device link metrics)
-// and 1.2 (40 metering counters and product identity). Tested offline with FW 001.003.003.
-// This file is for one F160 only. Replace the placeholder SOURCE_ID below with your own PowerTag source ID before use.
-// No configuration writes or resets. The normal Green Power response is retained.
+// Schneider Electric PowerTag Energy F160 3P / 3P+N (A9MEM1580) | external converter 2.0.0
+// Set SOURCE_ID to the last eight hex digits of this tag's Zigbee2MQTT IEEE address.
+// Read-only. Standard Green Power RxAfterTx replies are preserved.
 
 import * as exposes from 'zigbee-herdsman-converters/lib/exposes';
 import * as utils from 'zigbee-herdsman-converters/lib/utils';
 
-const SOURCE_ID = 0xe1234abc;
+const SOURCE_ID = 0xe1234abd;
 const ieee = '0x' + SOURCE_ID.toString(16).padStart(16, '0');
 const e = exposes.presets;
 const state = exposes.access.STATE;
@@ -129,10 +127,11 @@ field(DIAG, 0x011c, ['lastMessageLqi'], 'device_lqi',
     v => Number.isInteger(v) && v >= 0 && v <= 255 ? v : undefined,
     number('device_lqi', '', 'Last message LQI reported by the PowerTag (raw)'), true);
 
-// Avoid publishing the serial number (0xE004). Keep leading zeros on version strings.
+// Preserve serial numbers and version strings exactly, including leading zeros.
 for (const [id, aliases, property, title] of [
     [0x0005, ['modelId', 'modelID'], 'model_id', 'PowerTag model identifier'],
     [0xe001, ['firmwareVersion', 'swBuildId'], 'firmware_version', 'Firmware version'],
+    [0xe004, ['serialNumber'], 'serial_number', 'PowerTag serial number'],
     [0xe002, [], 'hardware_version', 'Hardware revision'],
     [0xe008, [], 'product_range', 'Product range'],
     [0xe009, [], 'product_name', 'Product name'],
@@ -147,24 +146,73 @@ field(BASIC, 0xe007, [], 'product_id', v => Number.isSafeInteger(v) ? v : undefi
 // Legacy firmware alias from the original F160 converter.
 fields.set(0xff14 + '/' + 0xe001, fields.get(BASIC + '/' + 0xe001));
 
+const unsigned = v => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+// A three-phase tag reports two codes. Do not apply the F63 single-pole mapping.
+field(ELEC, 0x4e10, [], 'phase_assignment', unsigned,
+    number('phase_assignment', '', 'F160 phase assignment register 4E10 (raw, mapping unverified)'), true);
+field(ELEC, 0x4e11, [], 'phase_4e11_raw', unsigned,
+    number('phase_4e11_raw', '', 'F160 electrical register 4E11 (raw, mapping unverified)'), true);
+field(0xff15, 0x0000, [], 'communication_period', v => unsigned(v) > 0 && v < 65535 ? v : undefined,
+    number('communication_period', 's', 'Configured device reporting period, individual measurements may arrive less often'), true);
+field(0xff14, 0x0300, [], 'rated_current', unsigned,
+    number('rated_current', 'A', 'Reported current rating'), true);
+field(ELEC, 0x0802, ['acCurrentOverload'], 'current_overload', current,
+    number('current_overload', 'A', 'Reported AC current overload threshold'), true);
+for (const [cluster, id, property, title] of [
+    [METER, 0x4502, 'power_factor_convention_code', 'Raw PF convention code, 0 observed with IEC'],
+    [0xff15, 0x0010, 'network_search_code', 'Network search code (raw, meaning unverified)'],
+    [0xff14, 0x0700, 'configuration_0700_raw', 'Unidentified configuration value FF14/0700'],
+    [BASIC, 0xe200, 'basic_e200_raw', 'Unidentified Basic value 0000/E200'],
+    [DIAG, 0x4000, 'diagnostic_4000_raw', 'Unidentified device diagnostic 0B05/4000, units unknown'],
+]) field(cluster, id, [], property, unsigned, number(property, '', title), true);
+
+// Optional local labels keyed by router IEEE address, e.g. '0x0011223344556677': 'Hall repeater'.
+// Resolve the short address afresh because a proxy can change or rejoin.
+const proxyLabels = {};
+const proxyName = textExpose('green_power_proxy', state).withDescription('Green Power proxy for the last accepted report');
+const proxyAddress = number('green_power_proxy_address', '', 'Green Power proxy network address (gppNwkAddr, decimal)');
+for (const cap of [proxyName, proxyAddress]) {
+    if (typeof cap.withCategory === 'function') cap.withCategory('diagnostic');
+    capabilities.push(cap);
+}
+
+function proxyInfo(device, addr) {
+    if (!Number.isInteger(addr) || addr < 0 || addr >= 0xfff8) {
+        return {green_power_proxy: null, green_power_proxy_address: null};
+    }
+    const hex = '0x' + addr.toString(16).toUpperCase().padStart(4, '0');
+    const router = device.constructor.byNetworkAddress?.(addr);
+    const label = proxyLabels[router?.ieeeAddr?.toLowerCase()] || router?.modelID;
+    return {green_power_proxy: label ? label + ' (' + hex + ')' : hex, green_power_proxy_address: addr};
+}
+
 function decodeFrame(data) {
     const frame = data.commandFrame;
     const result = {};
     if (!frame || (frame.manufacturerCode != null && frame.manufacturerCode !== 0x105e)) return result;
-    function put(cluster, key, raw, attrs) {
+    // Group 0xA3 by cluster before scaling. The same numeric attribute can
+    // mean entirely different things in 0x0702 and 0x0b05.
+    const groups = new Map();
+    function add(cluster, key, raw) {
         if (cluster == null || key == null || raw == null) return;
-        const attribute = /^0x[0-9a-f]+$/i.test(String(key)) ? Number(key) : key;
-        const rule = fields.get(Number(cluster) + '/' + attribute);
-        if (!rule) return;
-        const value = rule.convert(raw, attrs);
-        if (value !== undefined) result[rule.property] = value;
+        const id = Number(cluster);
+        const attr = /^0x[0-9a-f]+$/i.test(String(key)) ? Number(key) : key;
+        if (!groups.has(id)) groups.set(id, Object.create(null));
+        groups.get(id)[attr] = raw;
     }
     if (data.commandID === 0xa3 && Array.isArray(frame.reports)) {
-        // Each report has its own cluster. powerFactor in 0x0702 is the
-        // whole meter, while powerFactor in 0x0B04 belongs to phase A.
-        for (const r of frame.reports) if (r) put(r.clusterID, r.attribute, r.attrData, {});
-    } else if ((data.commandID === 0xa0 || data.commandID === 0xa1) && frame.attributes) {
-        for (const [key, raw] of Object.entries(frame.attributes)) put(frame.clusterID, key, raw, frame.attributes);
+        for (const r of frame.reports) if (r) add(r.clusterID, r.attribute, r.attrData);
+    } else if ((data.commandID === 0xa1 || data.commandID === 0xa0) && frame.attributes) {
+        for (const [key, raw] of Object.entries(frame.attributes)) add(frame.clusterID, key, raw);
+    }
+
+    for (const [cluster, attrs] of groups) {
+        for (const [key, raw] of Object.entries(attrs)) {
+            const rule = fields.get(cluster + '/' + key);
+            if (!rule) continue;
+            const value = rule.convert(raw, attrs);
+            if (value !== undefined) result[rule.property] = value;
+        }
     }
     return result;
 }
@@ -193,7 +241,7 @@ const powerTagF160 = {
                 gpdPayload: {commandID: 0xfe, buffer: Buffer.alloc(1)},
             }, {srcEndpoint: 242, disableDefaultResponse: true});
         }
-        return Object.keys(result).length ? result : undefined;
+        if (Object.keys(result).length) return Object.assign(result, proxyInfo(msg.device, data.gppNwkAddr));
     },
 };
 
@@ -201,7 +249,7 @@ export default {
     fingerprint: [{modelID: 'GreenPower_254', ieeeAddr: new RegExp('^' + ieee + '$', 'i'), priority: 1000}],
     model: 'A9MEM1580',
     vendor: 'Schneider Electric',
-    description: 'PowerTag Energy F160 3P / 3P+N (converter 1.2.0)',
+    description: 'PowerTag Energy F160 3P / 3P+N (converter 2.0.0)',
     icon: '/local/ExternalConverter/A9MEM1580.png',
     fromZigbee: [powerTagF160],
     toZigbee: [],
