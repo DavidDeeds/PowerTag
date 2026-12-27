@@ -22,12 +22,9 @@ Tested with Zigbee2MQTT 2.14.4, zigbee-herdsman 11.3.0 and zigbee-herdsman-conve
 5. Restart Zigbee2MQTT and check for **converter 2.0.0** in the device description. Open **Exposes** or listen to `zigbee2mqtt/<friendly_name>`. With MQTT discovery enabled, Home Assistant receives the sensors automatically. Some diagnostic entities may need enabling.
 6. Optional icons go in Home Assistant's `www/ExternalConverter/` directory. Use the matching [F63](assets/images/A9MEM1560.png) or [F160](assets/images/A9MEM1580.png) PNG without renaming it.
 
-<details>
-<summary>Example PowerTag in Zigbee2MQTT</summary>
 
 ![PowerTag device in Zigbee2MQTT](assets/images/zigbee2mqtt_PowerTag.png)
 
-</details>
 
 ## When values arrive
 
