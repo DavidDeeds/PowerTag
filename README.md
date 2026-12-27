@@ -251,4 +251,4 @@ Current state example:
 }
 ```
 
-Note that some of these take a while to populate as not all attributes come through on each transmission.
+Some of these values take a while to appear, because each transmission usually includes only the attributes that changed. A full cycle of all data being sent is typically around 12 minutes and 15 seconds.
